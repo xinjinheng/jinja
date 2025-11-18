@@ -16,6 +16,7 @@ from types import CodeType
 from markupsafe import Markup
 
 from . import nodes
+from .adaptive import AdaptiveRenderer
 from .compiler import CodeGenerator
 from .compiler import generate
 from .defaults import BLOCK_END_STRING
@@ -366,6 +367,10 @@ class Environment:
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async
+        
+        # Initialize adaptive rendering system
+        self.adaptive_renderer = AdaptiveRenderer(self)
+        
         _environment_config_check(self)
 
     def add_extension(self, extension: str | type["Extension"]) -> None:
@@ -1281,15 +1286,15 @@ class Template:
         """
         if self.environment.is_async:
             import asyncio
-
             return asyncio.run(self.render_async(*args, **kwargs))
 
-        ctx = self.new_context(dict(*args, **kwargs))
-
-        try:
-            return self.environment.concat(self.root_render_func(ctx))  # type: ignore
-        except Exception:
-            self.environment.handle_exception()
+        # Use adaptive rendering if enabled
+        result, metrics = self.environment.adaptive_renderer.render_with_monitoring(self, *args, **kwargs)
+        
+        # Update optimization strategies
+        self.environment.adaptive_renderer.update_optimization_strategies()
+        
+        return result
 
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This works similar to :meth:`render` but returns a coroutine
