@@ -48,6 +48,7 @@ from .runtime import Context
 from .runtime import new_context
 from .runtime import Undefined
 from .utils import _PassArg
+from .versioning import BaseVersionStore
 from .utils import concat
 from .utils import consume
 from .utils import import_string
@@ -316,6 +317,7 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        version_store: t.Optional[object] = None,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -365,6 +367,10 @@ class Environment:
         # load extensions
         self.extensions = load_extensions(self, extensions)
 
+        # Initialize version store
+        from .versioning import BaseVersionStore, FileSystemVersionStore
+        self.version_store: BaseVersionStore = version_store or FileSystemVersionStore()
+
         self.is_async = enable_async
         _environment_config_check(self)
 
@@ -408,6 +414,7 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
+        version_store: t.Optional[BaseVersionStore] = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -439,6 +446,9 @@ class Environment:
             if value is not missing:
                 setattr(rv, key, value)
 
+        if version_store is not missing:
+            rv.version_store = version_store
+
         if cache_size is not missing:
             rv.cache = create_cache(cache_size)
         else:
@@ -454,6 +464,175 @@ class Environment:
             rv.is_async = enable_async
 
         return _environment_config_check(rv)
+
+    def create_template_version(
+        self,
+        template_name: str,
+        source: str,
+        author: str | None = None,
+        message: str | None = None,
+        previous_version: str | None = None,
+    ) -> str:
+        """Create a new version of a template.
+
+        Args:
+            template_name: Name of the template.
+            source: Source code of the template.
+            author: Author of the version (optional).
+            message: Version description (optional).
+            previous_version: Previous version number (optional).
+
+        Returns:
+            The new version number.
+        """
+        return self.version_store.create_version(
+            template_name, source, author, message, previous_version
+        )
+
+    def get_template_version(self, template_name: str, version: str) -> "VersionMetadata":
+        """Get metadata for a specific version of a template.
+
+        Args:
+            template_name: Name of the template.
+            version: Version number.
+
+        Returns:
+            Version metadata.
+
+        Raises:
+            TemplateNotFound: If the version does not exist.
+        """
+        return self.version_store.get_version(template_name, version)
+
+    def get_template_version_history(self, template_name: str) -> list["VersionMetadata"]:
+        """Get the version history for a template.
+
+        Args:
+            template_name: Name of the template.
+
+        Returns:
+            List of version metadata, ordered from oldest to newest.
+
+        Raises:
+            TemplateNotFound: If the template has no versions.
+        """
+        return self.version_store.get_version_history(template_name)
+
+    def get_latest_template_version(self, template_name: str) -> "VersionMetadata":
+        """Get the latest version of a template.
+
+        Args:
+            template_name: Name of the template.
+
+        Returns:
+            Latest version metadata.
+
+        Raises:
+            TemplateNotFound: If the template has no versions.
+        """
+        return self.version_store.get_latest_version(template_name)
+
+    def delete_template_version(self, template_name: str, version: str) -> None:
+        """Delete a specific version of a template.
+
+        Args:
+            template_name: Name of the template.
+            version: Version number.
+
+        Raises:
+            TemplateNotFound: If the version does not exist.
+        """
+        return self.version_store.delete_version(template_name, version)
+
+    def rollback_template_version(self, template_name: str, version: str) -> str:
+        """Roll back a template to a specific version.
+
+        Args:
+            template_name: Name of the template.
+            version: Version number to roll back to.
+
+        Returns:
+            New version number created from the rollback.
+
+        Raises:
+            TemplateNotFound: If the version does not exist.
+        """
+        version_meta = self.version_store.get_version(template_name, version)
+        return self.version_store.create_version(
+            template_name,
+            version_meta["template_source"],
+            author="system (rollback)",
+            message=f"Rolled back to version {version}",
+            previous_version=self.version_store.get_latest_version(template_name)["version"]
+        )
+
+    def compare_template_versions(
+        self,
+        template_name: str,
+        version1: str,
+        version2: str,
+        format: str = "text"
+    ) -> str:
+        """Compare two versions of a template.
+
+        Args:
+            template_name: Name of the template.
+            version1: First version number.
+            version2: Second version number.
+            format: Output format ("text", "html", "json").
+
+        Returns:
+            The diff in the specified format.
+
+        Raises:
+            TemplateNotFound: If either version does not exist.
+        """
+        from .versioning import diff_templates
+        version1_meta = self.version_store.get_version(template_name, version1)
+        version2_meta = self.version_store.get_version(template_name, version2)
+        return diff_templates(version1_meta["template_source"], version2_meta["template_source"], format)
+
+    def get_template_by_version(self, template_name: str, version: str) -> "Template":
+        """Load a specific version of a template.
+
+        Args:
+            template_name: Name of the template.
+            version: Version number to load.
+
+        Returns:
+            Template instance.
+
+        Raises:
+            TemplateNotFound: If the version does not exist.
+        """
+        version_meta = self.version_store.get_version(template_name, version)
+        return self.from_string(version_meta["template_source"])
+
+    def save_template_version_from_loader(self, template_name: str, author: str | None = None, message: str | None = None) -> str:
+        """Save a template version from the current loader.
+
+        Args:
+            template_name: Name of the template to save from the loader.
+            author: Author of the version (optional).
+            message: Version description (optional).
+
+        Returns:
+            New version number.
+
+        Raises:
+            TemplateNotFound: If the template cannot be loaded.
+            RuntimeError: If no loader is configured for the environment.
+        """
+        if not self.loader:
+            raise RuntimeError("No loader configured for environment")
+
+        try:
+            source, filename, uptodate = self.loader.get_source(self, template_name)
+            return self.create_template_version(template_name, source, author, message)
+        except TemplateNotFound:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"Failed to load template {template_name}: {e}")
 
     @property
     def lexer(self) -> Lexer:
