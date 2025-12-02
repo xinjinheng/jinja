@@ -3,6 +3,8 @@ options.
 """
 
 import os
+import signal
+import time
 import typing
 import typing as t
 import weakref
@@ -38,6 +40,7 @@ from .exceptions import TemplateNotFound
 from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
 from .exceptions import TemplateSyntaxError
+from .exceptions import TemplateTimeoutError
 from .exceptions import UndefinedError
 from .lexer import get_lexer
 from .lexer import Lexer
@@ -316,7 +319,11 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
-    ):
+        timeout: float | None = None,
+        enable_detailed_errors: bool = True,
+        enable_snapshot: bool = True,
+        snapshot_mask_sensitive: bool = True,
+    ): 
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
         #   passed by keyword rather than position.  However it's important to
@@ -366,6 +373,18 @@ class Environment:
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async
+        
+        # Timeout and error enhancement configuration
+        if timeout is not None and timeout < 0:
+            raise ValueError("Timeout must be a non-negative number or None")
+        self.timeout = timeout
+        self.enable_detailed_errors = enable_detailed_errors
+        self.enable_snapshot = enable_snapshot
+        self.snapshot_mask_sensitive = snapshot_mask_sensitive
+        
+        # Context snapshot storage
+        self._last_context: t.Optional[Context] = None
+        
         _environment_config_check(self)
 
     def add_extension(self, extension: str | type["Extension"]) -> None:
@@ -408,7 +427,11 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
-    ) -> "te.Self":
+        timeout: float | None = missing,
+        enable_detailed_errors: bool = missing,
+        enable_snapshot: bool = missing,
+        snapshot_mask_sensitive: bool = missing,
+    ) -> "te.Self": 
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
         Extensions cannot be removed for an overlayed environment.  An overlayed
@@ -935,9 +958,28 @@ class Environment:
     def handle_exception(self, source: str | None = None) -> "te.NoReturn":
         """Exception handling helper.  This is used internally to either raise
         rewritten exceptions or return a rendered traceback for the template.
+        
+        This enhanced version adds additional context information to exceptions,
+        including template paths and context snapshots when enabled.
         """
         from .debug import rewrite_traceback_stack
-
+        import sys
+        
+        # Get original exception info
+        exc_info = sys.exc_info()
+        exc_type, exc_value, exc_traceback = exc_info
+        
+        # Enhance exception with additional context
+        if exc_value is not None:
+            # Add filename if not already present
+            if hasattr(exc_value, "filename") and exc_value.filename is None and source is not None:
+                exc_value.filename = source
+            
+            # Add context snapshot if enabled and available
+            if self.enable_snapshot and hasattr(self, "_last_context"):
+                context_snapshot = self._create_context_snapshot(self._last_context)
+                setattr(exc_value, "context_snapshot", context_snapshot)
+        
         raise rewrite_traceback_stack(source=source)
 
     def join_path(self, template: str, parent: str) -> str:
@@ -1269,6 +1311,28 @@ class Template:
 
         return t
 
+    def _create_context_snapshot(self, ctx: Context) -> dict[str, t.Any]:
+        """Create a snapshot of the rendering context with optional sensitive data masking."""
+        if not self.environment.enable_snapshot:
+            return {}
+        
+        snapshot = {}
+        for key, value in ctx.items():
+            if self.environment.snapshot_mask_sensitive and key.lower() in ["password", "secret", "token", "api_key", "auth"]:
+                snapshot[key] = "**********"
+            else:
+                try:
+                    snapshot[key] = repr(value)
+                except:
+                    snapshot[key] = f"<unrepresentable {type(value).__name__}>"
+        
+        return snapshot
+    
+    def _timeout_handler(self, signum, frame, timeout: float, start_time: float):
+        """Signal handler for synchronous timeouts."""
+        elapsed = time.time() - start_time
+        raise TemplateTimeoutError(timeout, elapsed, self.name, self.filename)
+
     def render(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This method accepts the same arguments as the `dict` constructor:
         A dict, a dict subclass or some keyword arguments.  If no arguments
@@ -1285,11 +1349,41 @@ class Template:
             return asyncio.run(self.render_async(*args, **kwargs))
 
         ctx = self.new_context(dict(*args, **kwargs))
-
+        
+        # Save context for exception handling
+        if self.environment.enable_snapshot:
+            self.environment._last_context = ctx
+            
+        timeout = self.environment.timeout
+        start_time = time.time()
+        
         try:
+            if timeout is not None and timeout > 0:
+                # Set up timeout signal handler
+                original_handler = signal.getsignal(signal.SIGALRM)
+                signal.signal(signal.SIGALRM, lambda s, f: self._timeout_handler(s, f, timeout, start_time))
+                signal.setitimer(signal.ITIMER_REAL, timeout)
+            
             return self.environment.concat(self.root_render_func(ctx))  # type: ignore
-        except Exception:
+        except TemplateTimeoutError:
+            # Re-raise timeout error directly
+            raise
+        except Exception as e:
+            if self.environment.enable_detailed_errors and hasattr(e, "__dict__"):
+                # Enhance exception with context information
+                e.template_name = self.name
+                e.template_filename = self.filename
+                e.render_context = self._create_context_snapshot(ctx)
+                e.render_elapsed = time.time() - start_time
             self.environment.handle_exception()
+        finally:
+            # Clean up timeout handler
+            if timeout is not None and timeout > 0:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            # Clean up context snapshot
+            if self.environment.enable_snapshot:
+                self.environment._last_context = None
 
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This works similar to :meth:`render` but returns a coroutine
@@ -1306,13 +1400,48 @@ class Template:
             )
 
         ctx = self.new_context(dict(*args, **kwargs))
-
+        
+        # Save context for exception handling
+        if self.environment.enable_snapshot:
+            self.environment._last_context = ctx
+            
+        timeout = self.environment.timeout
+        start_time = time.time()
+        
         try:
-            return self.environment.concat(  # type: ignore
-                [n async for n in self.root_render_func(ctx)]  # type: ignore
-            )
-        except Exception:
+            if timeout is not None and timeout > 0:
+                # Use asyncio timeout for async rendering
+                import asyncio
+                
+                async def render_task():
+                    return self.environment.concat(  # type: ignore
+                        [n async for n in self.root_render_func(ctx)]  # type: ignore
+                    )
+                
+                result = await asyncio.wait_for(render_task(), timeout=timeout)
+                return result
+            else:
+                return self.environment.concat(  # type: ignore
+                    [n async for n in self.root_render_func(ctx)]  # type: ignore
+                )
+        except asyncio.TimeoutError:
+            elapsed = time.time() - start_time
+            raise TemplateTimeoutError(timeout, elapsed, self.name, self.filename)
+        except TemplateTimeoutError:
+            # Re-raise timeout error directly
+            raise
+        except Exception as e:
+            if self.environment.enable_detailed_errors and hasattr(e, "__dict__"):
+                # Enhance exception with context information
+                e.template_name = self.name
+                e.template_filename = self.filename
+                e.render_context = self._create_context_snapshot(ctx)
+                e.render_elapsed = time.time() - start_time
             return self.environment.handle_exception()
+        finally:
+            # Clean up context snapshot
+            if self.environment.enable_snapshot:
+                self.environment._last_context = None
 
     def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a

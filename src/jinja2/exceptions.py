@@ -164,3 +164,37 @@ class FilterArgumentError(TemplateRuntimeError):
     """This error is raised if a filter was called with inappropriate
     arguments
     """
+
+
+class TemplateTimeoutError(TemplateRuntimeError):
+    """Raised if a template rendering exceeded the configured timeout.
+    
+    :param timeout: The maximum allowed time in seconds.
+    :param elapsed: The time elapsed before the timeout was triggered.
+    :param name: The name of the template that timed out.
+    :param filename: The filename of the template that timed out.
+    """
+
+    def __init__(
+        self,
+        timeout: float,
+        elapsed: float,
+        name: str | None = None,
+        filename: str | None = None,
+    ) -> None:
+        message = f"Template rendering timed out after {elapsed:.2f} seconds. Maximum allowed time was {timeout} seconds."
+        super().__init__(message)
+        self.timeout = timeout
+        self.elapsed = elapsed
+        self.name = name
+        self.filename = filename
+
+    def __str__(self) -> str:
+        location = ""
+        name = self.filename or self.name
+        if name:
+            location = f' in template "{name}"'
+        return f"{self.message}{location}"
+
+    def __reduce__(self):
+        return self.__class__, (self.timeout, self.elapsed, self.name, self.filename)
