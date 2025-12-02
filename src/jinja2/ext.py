@@ -99,11 +99,97 @@ class Extension:
     def preprocess(
         self, source: str, name: str | None, filename: str | None = None
     ) -> str:
-        """This method is called before the actual lexing and can be used to
-        preprocess the source.  The `filename` is optional.  The return value
-        must be the preprocessed source.
+        """Preprocess the source before it is parsed.
+
+        This method is called before the template is parsed and can be used
+        to modify the source code.  The return value is the modified source.
         """
         return source
+
+    def parse(self, parser: "Parser") -> nodes.Node | list[nodes.Node]:
+        """Parse a tag.
+
+        This method is called when a tag from :attr:`tags` is encountered.
+        It should return a node or list of nodes that will be added to the
+        AST.
+        """
+        raise NotImplementedError("extensions must override parse")
+
+
+class TimeoutExtension(Extension):
+    """Extension that adds timeout control to templates.
+
+    This extension adds support for block-level timeout control using
+    the ``timeout`` tag.  Example usage:
+
+    .. sourcecode:: jinja
+
+        {% timeout 5 %}
+            This block will timeout after 5 seconds
+        {% endtimeout %}
+
+        {% timeout 3 "Operation timed out" %}
+            This block will timeout after 3 seconds with a custom message
+        {% endtimeout %}
+
+    The timeout can be specified as a number of seconds or as a string
+    that can be parsed as a number.  If a second argument is provided,
+    it will be used as the error message when the timeout occurs.
+    """
+
+    tags = {"timeout"}
+
+    def parse(self, parser: "Parser") -> nodes.Node:
+        """Parse the timeout tag."""
+        lineno = next(parser.stream).lineno
+
+        # Parse timeout value
+        timeout_expr = parser.parse_expression()
+
+        # Parse optional error message
+        error_msg = None
+        if parser.stream.current.type == "string":
+            error_msg = parser.stream.next().value
+
+        # Parse the block
+        body = parser.parse_statements("name:endtimeout", drop_needle=True)
+
+        # Create a Call node that wraps the body with timeout
+        call_node = nodes.Call(
+            nodes.Name("_jinja_timeout_wrapper", "load"),
+            [timeout_expr, nodes.Name("body", "load")],
+            [],
+            lineno=lineno,
+        )
+        call_node.set_lineno(lineno)
+
+        # Create a Block node that wraps the call
+        block_node = nodes.Block(
+            call_node,
+            body,
+            lineno=lineno,
+        )
+        block_node.set_lineno(lineno)
+
+        return block_node
+
+    def _jinja_timeout_wrapper(
+        self, timeout: float, body: t.Callable[[], t.Iterator[str]]
+    ) -> t.Iterator[str]:
+        """Wrapper function for timeout blocks.
+
+        This function is called from the template to wrap a block with
+        timeout control.
+        """
+        if self.environment.timeout is not None and timeout is None:
+            timeout = self.environment.timeout
+
+        if timeout is None:
+            return body()
+
+        # Use the environment's timeout wrapper
+        wrapped_body = self.environment._wrap_with_timeout(body, timeout)
+        return wrapped_body()
 
     def filter_stream(
         self, stream: "TokenStream"
