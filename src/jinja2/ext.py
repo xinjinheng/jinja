@@ -241,6 +241,199 @@ def _make_new_npgettext(
     return npgettext
 
 
+class TimeoutExtension(Extension):
+    """This extension adds timeout support to template blocks.
+    
+    Usage:
+        {% block content timeout=5 %}
+            ... content that should timeout after 5 seconds ...
+        {% endblock %}
+        
+        {% timeout 3 %}
+            ... content that should timeout after 3 seconds ...
+        {% endtimeout %}
+    """
+
+    tags = {"timeout"}
+
+    def __init__(self, environment: Environment) -> None:
+        super().__init__(environment)
+        self._original_block_parser = None
+        
+        # Monkey patch the block parser to support timeout parameter
+        from jinja2 import parser
+        self._original_block_parser = parser.Parser.parse_block
+        original_parse_block = self._original_block_parser
+        
+        def patched_parse_block(self):
+            return self._parse_block_with_timeout()
+        
+        def _parse_block_with_timeout(self):
+            lineno = next(self.stream).lineno
+            name = self.stream.expect("name").value
+            
+            # Check for timeout parameter
+            timeout_expr = None
+            if self.stream.current.type == "assign":
+                # Look ahead to see if it's a timeout parameter
+                backup = self.stream.backup()
+                try:
+                    next(self.stream)
+                    if self.stream.current.value == "timeout":
+                        next(self.stream)
+                        self.stream.expect("assign")
+                        timeout_expr = self.parse_expression()
+                    else:
+                        # Not a timeout parameter, restore stream
+                        self.stream.restore(backup)
+                except:
+                    # Something went wrong, restore stream
+                    self.stream.restore(backup)
+            
+            # Continue with original block parsing
+            self.stream.skip_if("colon")
+            body = self.parse_statements("name:endblock", drop_needle=True)
+            block_node = nodes.Block(body, lineno=lineno, name=name)
+            
+            # If timeout is set, wrap the block
+            if timeout_expr is not None:
+                # Create call to timeout wrapper
+                call = nodes.CallBlock(
+                    nodes.ExtensionAttribute(
+                        nodes.Const(self.identifier),
+                        "wrap_timeout",
+                        lineno=lineno
+                    ),
+                    [timeout_expr],
+                    [],
+                    block_node,
+                    lineno=lineno
+                )
+                return call
+            
+            return block_node
+        
+        parser.Parser._parse_block_with_timeout = _parse_block_with_timeout
+        parser.Parser.parse_block = patched_parse_block
+    
+    def parse_timeout_block(self, parser: "Parser") -> nodes.Node:
+        """Parse the standalone {% timeout %} tag."""
+        lineno = next(parser.stream).lineno
+        
+        # Parse timeout value
+        timeout_expr = parser.parse_expression()
+        
+        # Skip any trailing tokens until endblock
+        parser.stream.skip_if("colon")
+        body = parser.parse_statements("name:endtimeout", drop_needle=True)
+        
+        # Create call to timeout wrapper using CallBlock
+        call = nodes.CallBlock(
+            nodes.ExtensionAttribute(
+                nodes.Const(self.identifier),
+                "wrap_timeout",
+                lineno=lineno
+            ),
+            [timeout_expr],
+            [],
+            nodes.Block(body, lineno=lineno),
+            lineno=lineno
+        )
+        
+        return call
+    
+    def close(self) -> None:
+        """Clean up monkey patches when extension is unloaded."""
+        from jinja2 import parser
+        if hasattr(parser.Parser, '_parse_block_with_timeout'):
+            delattr(parser.Parser, '_parse_block_with_timeout')
+        if self._original_block_parser is not None:
+            parser.Parser.parse_block = self._original_block_parser
+    
+
+    
+    @pass_context
+    def wrap_timeout(self, __context: Context, timeout: float, func: t.Callable) -> t.Any:
+        """Wrap a callable with timeout handling.
+        
+        Automatically handles both sync and async environments,
+        and provides Windows compatibility.
+        """
+        import time
+        import sys
+        from .exceptions import TemplateTimeoutError
+        
+        start_time = time.time()
+        
+        # Check if this is an async context
+        if __context.environment.is_async:
+            import asyncio
+            
+            async def async_wrapper():
+                try:
+                    return await asyncio.wait_for(func(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    elapsed = time.time() - start_time
+                    raise TemplateTimeoutError(timeout, elapsed, __context.name, __context.filename)
+            
+            return async_wrapper()
+        
+        # Sync environment
+        try:
+            if sys.platform != "win32":
+                # Use SIGALRM for Unix-like systems
+                import signal
+                
+                def timeout_handler(signum, frame):
+                    elapsed = time.time() - start_time
+                    raise TemplateTimeoutError(timeout, elapsed, __context.name, __context.filename)
+                
+                original_handler = signal.getsignal(signal.SIGALRM)
+                signal.signal(signal.SIGALRM, timeout_handler)
+                signal.setitimer(signal.ITIMER_REAL, timeout)
+                
+                try:
+                    return func()
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, original_handler or signal.SIG_DFL)
+            else:
+                # Windows fallback using thread-based timeout
+                import threading
+                
+                result = None
+                exception = None
+                
+                def worker():
+                    nonlocal result, exception
+                    try:
+                        result = func()
+                    except Exception as e:
+                        exception = e
+                
+                thread = threading.Thread(target=worker)
+                thread.start()
+                thread.join(timeout)
+                
+                if thread.is_alive():
+                    elapsed = time.time() - start_time
+                    raise TemplateTimeoutError(timeout, elapsed, __context.name, __context.filename)
+                
+                if exception is not None:
+                    raise exception
+                
+                return result
+        except TemplateTimeoutError:
+            raise
+        except Exception as e:
+            # Enhance other exceptions with context
+            if hasattr(e, "__dict__"):
+                e.template_name = __context.name
+                e.template_filename = __context.filename
+                e.render_elapsed = time.time() - start_time
+            raise
+
+
 class InternationalizationExtension(Extension):
     """This extension adds gettext support to Jinja."""
 
