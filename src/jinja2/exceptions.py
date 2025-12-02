@@ -164,3 +164,44 @@ class FilterArgumentError(TemplateRuntimeError):
     """This error is raised if a filter was called with inappropriate
     arguments
     """
+
+
+class TemplateTimeoutError(TemplateRuntimeError):
+    """Raised if a template render exceeds the maximum allowed execution time.
+    
+    .. versionadded:: 3.2
+    """
+    
+    def __init__(
+        self,
+        message: str,
+        timeout: float,
+        elapsed: float,
+        template_name: str | None = None,
+        filename: str | None = None,
+        lineno: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.timeout = timeout
+        self.elapsed = elapsed
+        self.template_name = template_name
+        self.filename = filename
+        self.lineno = lineno
+    
+    def __str__(self) -> str:
+        location = []
+        if self.filename:
+            location.append(f'File "{self.filename}"')
+        elif self.template_name:
+            location.append(f'Template "{self.template_name}"')
+        if self.lineno is not None:
+            location.append(f'line {self.lineno}')
+        
+        location_str = f' ({" ".join(location)})' if location else ''
+        return f'{self.message}{location_str} (timeout: {self.timeout:.2f}s, elapsed: {self.elapsed:.2f}s)'
+    
+    def __reduce__(self):  # type: ignore
+        return (
+            self.__class__,
+            (self.message, self.timeout, self.elapsed, self.template_name, self.filename, self.lineno)
+        )

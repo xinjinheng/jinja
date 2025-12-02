@@ -1,0 +1,6 @@
+@echo off
+echo Running basic test...
+python test_basic.py
+echo.
+echo Running timeout test...
+python test_timeout.py

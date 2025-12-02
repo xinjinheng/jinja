@@ -3,6 +3,7 @@ options.
 """
 
 import os
+import sys
 import typing
 import typing as t
 import weakref
@@ -38,6 +39,7 @@ from .exceptions import TemplateNotFound
 from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
 from .exceptions import TemplateSyntaxError
+from .exceptions import TemplateTimeoutError
 from .exceptions import UndefinedError
 from .lexer import get_lexer
 from .lexer import Lexer
@@ -316,6 +318,9 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        timeout: t.Optional[float] = None,
+        enable_timeout_details: bool = True,
+        enable_error_details: bool = True,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -366,6 +371,9 @@ class Environment:
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async
+        self.timeout = timeout
+        self.enable_timeout_details = enable_timeout_details
+        self.enable_error_details = enable_error_details
         _environment_config_check(self)
 
     def add_extension(self, extension: str | type["Extension"]) -> None:
@@ -374,6 +382,15 @@ class Environment:
         .. versionadded:: 2.5
         """
         self.extensions.update(load_extensions(self, [extension]))
+
+    def add_timeout_extension(self) -> None:
+        """Adds the TimeoutExtension to the environment.
+
+        This method adds the TimeoutExtension to the environment, which
+        provides block-level timeout control using the ``timeout`` tag.
+        """
+        from .ext import TimeoutExtension
+        self.add_extension(TimeoutExtension)
 
     def extend(self, **attributes: t.Any) -> None:
         """Add the items to the instance of the environment if they do not exist
@@ -408,6 +425,9 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
+        timeout: t.Optional[float] = missing,
+        enable_timeout_details: bool = missing,
+        enable_error_details: bool = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -452,6 +472,13 @@ class Environment:
 
         if enable_async is not missing:
             rv.is_async = enable_async
+        
+        if timeout is not missing:
+            rv.timeout = timeout
+        if enable_timeout_details is not missing:
+            rv.enable_timeout_details = enable_timeout_details
+        if enable_error_details is not missing:
+            rv.enable_error_details = enable_error_details
 
         return _environment_config_check(rv)
 
@@ -493,6 +520,73 @@ class Environment:
             return obj[attribute]
         except (TypeError, LookupError, AttributeError):
             return self.undefined(obj=obj, name=attribute)
+
+    def _wrap_with_timeout(self, func: t.Callable, timeout: t.Optional[float] = None) -> t.Callable:
+        """Wrap a function with timeout control.
+        
+        This method wraps a function with timeout control. If a timeout is
+        provided, the function will be executed with the specified timeout.
+        If no timeout is provided, the environment's global timeout will be used.
+        
+        Args:
+            func: The function to wrap.
+            timeout: Optional timeout in seconds. If None, uses the environment's
+                global timeout.
+        
+        Returns:
+            The wrapped function.
+        """
+        timeout = timeout if timeout is not None else self.timeout
+        
+        if timeout is None:
+            return func
+        
+        if self.is_async:
+            # Async timeout using asyncio.wait_for
+            async def async_wrapper(*args, **kwargs):
+                import asyncio
+                
+                try:
+                    return await asyncio.wait_for(func(*args, **kwargs), timeout)
+                except asyncio.TimeoutError:
+                    raise TemplateTimeoutError(
+                        timeout=timeout,
+                        elapsed=timeout,
+                        template_name=self.name
+                    )
+            
+            return async_wrapper
+        else:
+            # Sync timeout using signal
+            import signal
+            
+            def timeout_handler(signum, frame):
+                raise TemplateTimeoutError(
+                    timeout=timeout,
+                    elapsed=timeout,
+                    template_name=self.name
+                )
+            
+            def sync_wrapper(*args, **kwargs):
+                # Save original signal handler
+                original_handler = signal.getsignal(signal.SIGALRM)
+                
+                try:
+                    # Set up timeout
+                    signal.signal(signal.SIGALRM, timeout_handler)
+                    signal.setitimer(signal.ITIMER_REAL, timeout)
+                    
+                    # Execute the function
+                    return func(*args, **kwargs)
+                except TemplateTimeoutError:
+                    # Re-raise the timeout error
+                    raise
+                finally:
+                    # Restore original signal handler
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, original_handler)
+            
+            return sync_wrapper
 
     def _filter_test_common(
         self,
@@ -938,6 +1032,25 @@ class Environment:
         """
         from .debug import rewrite_traceback_stack
 
+        # Get the current exception
+        exc_info = sys.exc_info()
+        
+        # If we have an exception and we're enabled to add details
+        if exc_info[0] is not None and self.enable_error_details:
+            exc = exc_info[1]
+            
+            # Add template path to the exception
+            if hasattr(exc, 'template_name') and exc.template_name is None:
+                exc.template_name = self.name
+            
+            # Add more detailed context information
+            if hasattr(exc, 'add_context'):
+                exc.add_context(
+                    template_name=self.name,
+                    filename=self.filename,
+                    source=source
+                )
+        
         raise rewrite_traceback_stack(source=source)
 
     def join_path(self, template: str, parent: str) -> str:
@@ -1286,8 +1399,11 @@ class Template:
 
         ctx = self.new_context(dict(*args, **kwargs))
 
+        # Wrap the render function with timeout control
+        wrapped_render = self.environment._wrap_with_timeout(self.root_render_func)
+
         try:
-            return self.environment.concat(self.root_render_func(ctx))  # type: ignore
+            return self.environment.concat(wrapped_render(ctx))  # type: ignore
         except Exception:
             self.environment.handle_exception()
 
@@ -1307,9 +1423,12 @@ class Template:
 
         ctx = self.new_context(dict(*args, **kwargs))
 
+        # Wrap the render function with timeout control
+        wrapped_render = self.environment._wrap_with_timeout(self.root_render_func)
+
         try:
             return self.environment.concat(  # type: ignore
-                [n async for n in self.root_render_func(ctx)]  # type: ignore
+                [n async for n in wrapped_render(ctx)]  # type: ignore
             )
         except Exception:
             return self.environment.handle_exception()
