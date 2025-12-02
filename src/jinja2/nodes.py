@@ -350,11 +350,12 @@ class Macro(Stmt):
     a list of nodes for the macro body.
     """
 
-    fields = ("name", "args", "defaults", "body")
+    fields = ("name", "args", "defaults", "body", "timeout")
     name: str
     args: list["Name"]
     defaults: list["Expr"]
     body: list[Node]
+    timeout: Expr | None
 
 
 class CallBlock(Stmt):
@@ -397,20 +398,22 @@ class Block(Stmt):
         the `required` field was added.
     """
 
-    fields = ("name", "body", "scoped", "required")
+    fields = ("name", "body", "scoped", "required", "timeout")
     name: str
     body: list[Node]
     scoped: bool
     required: bool
+    timeout: Expr | None
 
 
 class Include(Stmt):
     """A node that represents the include tag."""
 
-    fields = ("template", "with_context", "ignore_missing")
+    fields = ("template", "with_context", "ignore_missing", "timeout")
     template: "Expr"
     with_context: bool
     ignore_missing: bool
+    timeout: Expr | None
 
 
 class Import(Stmt):

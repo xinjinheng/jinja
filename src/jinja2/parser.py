@@ -294,6 +294,7 @@ class Parser:
         node.name = self.stream.expect("name").value
         node.scoped = self.stream.skip_if("name:scoped")
         node.required = self.stream.skip_if("name:required")
+        node.timeout = None
 
         # common problem people encounter when switching from django
         # to jinja.  we do not support hyphens in block names, so let's
@@ -303,6 +304,15 @@ class Parser:
                 "Block names in Jinja have to be valid Python identifiers and may not"
                 " contain hyphens, use an underscore instead."
             )
+
+        while self.stream.current.test("name"):
+            option = self.stream.current.value
+            self.stream.skip()
+            if option == "timeout":
+                self.stream.expect("assign")
+                node.timeout = self.parse_expression()
+            else:
+                self.fail(f"Unknown block option '{option}'")
 
         node.body = self.parse_statements(("name:endblock",), drop_needle=True)
 
@@ -348,6 +358,14 @@ class Parser:
             self.stream.skip(2)
         else:
             node.ignore_missing = False
+        while self.stream.current.test("name"):
+            option = self.stream.current.value
+            self.stream.skip()
+            if option == "timeout":
+                self.stream.expect("assign")
+                node.timeout = self.parse_expression()
+            else:
+                self.fail(f"Unknown include option '{option}'")
         return self.parse_import_context(node, True)
 
     def parse_import(self) -> nodes.Import:
@@ -440,6 +458,15 @@ class Parser:
         node = nodes.Macro(lineno=next(self.stream).lineno)
         node.name = self.parse_assign_target(name_only=True).name
         self.parse_signature(node)
+        node.timeout = None
+        while self.stream.current.test("name"):
+            option = self.stream.current.value
+            self.stream.skip()
+            if option == "timeout":
+                self.stream.expect("assign")
+                node.timeout = self.parse_expression()
+            else:
+                self.fail(f"Unknown macro option '{option}'")
         node.body = self.parse_statements(("name:endmacro",), drop_needle=True)
         return node
 
