@@ -683,8 +683,20 @@ class CodeGenerator(NodeVisitor):
             self.outdent()
         self.pop_parameter_definitions()
 
-        self.blockvisit(node.body, frame)
-        self.return_buffer_contents(frame, force_unescaped=True)
+        # 添加超时控制
+        if isinstance(node, nodes.Macro) and node.timeout:
+            self.writeline(f"timeout_val = ")
+            self.visit(node.timeout, frame)
+            self.writeline()
+            self.writeline("with environment.timeout_manager(timeout_val):")
+            self.indent()
+            self.blockvisit(node.body, frame)
+            self.return_buffer_contents(frame, force_unescaped=True)
+            self.outdent()
+        else:
+            self.blockvisit(node.body, frame)
+            self.return_buffer_contents(frame, force_unescaped=True)
+
         self.leave_frame(frame, with_python_scope=True)
         self.outdent()
 
@@ -969,25 +981,52 @@ class CodeGenerator(NodeVisitor):
             )
             self.outdent()
 
-        if not self.environment.is_async and frame.buffer is None:
-            self.writeline(
-                f"yield from context.blocks[{node.name!r}][0]({context})", node
-            )
+        if node.timeout:
+            self.writeline(f"timeout_val = ")
+            self.visit(node.timeout, frame)
+            self.writeline()
+            self.writeline("with environment.timeout_manager(timeout_val):")
+            self.indent()
+            if not self.environment.is_async and frame.buffer is None:
+                self.writeline(
+                    f"yield from context.blocks[{node.name!r}][0]({context})", node
+                )
+            else:
+                self.writeline(f"gen = context.blocks[{node.name!r}][0]({context})")
+                self.writeline("try:")
+                self.indent()
+                self.writeline(
+                    f"{self.choose_async()}for event in gen:",
+                    node,
+                )
+                self.indent()
+                self.simple_write("event", frame)
+                self.outdent()
+                self.outdent()
+                self.writeline(
+                    f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
+                )
+            self.outdent()
         else:
-            self.writeline(f"gen = context.blocks[{node.name!r}][0]({context})")
-            self.writeline("try:")
-            self.indent()
-            self.writeline(
-                f"{self.choose_async()}for event in gen:",
-                node,
-            )
-            self.indent()
-            self.simple_write("event", frame)
-            self.outdent()
-            self.outdent()
-            self.writeline(
-                f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
-            )
+            if not self.environment.is_async and frame.buffer is None:
+                self.writeline(
+                    f"yield from context.blocks[{node.name!r}][0]({context})", node
+                )
+            else:
+                self.writeline(f"gen = context.blocks[{node.name!r}][0]({context})")
+                self.writeline("try:")
+                self.indent()
+                self.writeline(
+                    f"{self.choose_async()}for event in gen:",
+                    node,
+                )
+                self.indent()
+                self.simple_write("event", frame)
+                self.outdent()
+                self.outdent()
+                self.writeline(
+                    f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
+                )
 
         self.outdent(level)
 
@@ -1065,28 +1104,58 @@ class CodeGenerator(NodeVisitor):
             self.simple_write("event", frame)
             self.outdent()
 
-        if node.with_context:
-            self.writeline(
-                f"gen = template.root_render_func("
-                "template.new_context(context.get_all(), True,"
-                f" {self.dump_local_context(frame)}))"
-            )
-            self.writeline("try:")
+        if node.timeout:
+            self.writeline(f"timeout_val = ")
+            self.visit(node.timeout, frame)
+            self.writeline()
+            self.writeline("with environment.timeout_manager(timeout_val):")
             self.indent()
-            self.writeline(f"{self.choose_async()}for event in gen:")
-            loop_body()
+            if node.with_context:
+                self.writeline(
+                    f"gen = template.root_render_func("
+                    "template.new_context(context.get_all(), True,"
+                    f" {self.dump_local_context(frame)}))"
+                )
+                self.writeline("try:")
+                self.indent()
+                self.writeline(f"{self.choose_async()}for event in gen:")
+                loop_body()
+                self.outdent()
+                self.writeline(
+                    f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
+                )
+            elif self.environment.is_async:
+                self.writeline(
+                    "for event in (await template._get_default_module_async())"
+                    "._body_stream:"
+                )
+                loop_body()
+            else:
+                self.writeline("yield from template._get_default_module()._body_stream")
             self.outdent()
-            self.writeline(
-                f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
-            )
-        elif self.environment.is_async:
-            self.writeline(
-                "for event in (await template._get_default_module_async())"
-                "._body_stream:"
-            )
-            loop_body()
         else:
-            self.writeline("yield from template._get_default_module()._body_stream")
+            if node.with_context:
+                self.writeline(
+                    f"gen = template.root_render_func("
+                    "template.new_context(context.get_all(), True,"
+                    f" {self.dump_local_context(frame)}))"
+                )
+                self.writeline("try:")
+                self.indent()
+                self.writeline(f"{self.choose_async()}for event in gen:")
+                loop_body()
+                self.outdent()
+                self.writeline(
+                    f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
+                )
+            elif self.environment.is_async:
+                self.writeline(
+                    "for event in (await template._get_default_module_async())"
+                    "._body_stream:"
+                )
+                loop_body()
+            else:
+                self.writeline("yield from template._get_default_module()._body_stream")
 
         if node.ignore_missing:
             self.outdent()

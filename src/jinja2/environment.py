@@ -316,6 +316,7 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        timeout: float | None = None,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -366,7 +367,35 @@ class Environment:
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async
+        self.timeout = timeout
         _environment_config_check(self)
+
+    def timeout_manager(self, timeout: float | None = None) -> t.ContextManager[None]:
+        """Return a context manager that enforces a timeout for the wrapped code.
+
+        This context manager can be used to limit the execution time of
+        code blocks. If the timeout is reached, a TimeoutError is raised.
+        """
+        import threading
+
+        class TimeoutException(Exception):
+            pass
+
+        def timeout_func():
+            raise TimeoutException("Execution timed out")
+
+        timer = threading.Timer(timeout or self.timeout, timeout_func)
+
+        class TimeoutContextManager:
+            def __enter__(self):
+                timer.start()
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                timer.cancel()
+                if exc_type is TimeoutException:
+                    raise TimeoutError("Execution timed out") from exc_val
+
+        return TimeoutContextManager()
 
     def add_extension(self, extension: str | type["Extension"]) -> None:
         """Adds an extension after the environment was created.
@@ -1284,12 +1313,50 @@ class Template:
 
             return asyncio.run(self.render_async(*args, **kwargs))
 
+        timeout = kwargs.pop('timeout', self.environment.timeout)
         ctx = self.new_context(dict(*args, **kwargs))
 
-        try:
-            return self.environment.concat(self.root_render_func(ctx))  # type: ignore
-        except Exception:
-            self.environment.handle_exception()
+        if timeout is None:
+            try:
+                return self.environment.concat(self.root_render_func(ctx))  # type: ignore
+            except Exception:
+                self.environment.handle_exception()
+        else:
+            import threading
+            import time
+            from .exceptions import TemplateTimeoutError
+
+            result = []
+            exception = None
+
+            def render_thread():
+                nonlocal result, exception
+                try:
+                    result = list(self.root_render_func(ctx))
+                except Exception as e:
+                    exception = e
+
+            thread = threading.Thread(target=render_thread)
+            thread.start()
+            thread.join(timeout)
+
+            if thread.is_alive():
+                # Thread is still running, timeout occurred
+                elapsed = timeout
+                raise TemplateTimeoutError(
+                    f"Template rendering exceeded timeout of {timeout:.2f}s",
+                    timeout=timeout,
+                    elapsed=elapsed,
+                    template_name=self.name,
+                    filename=self.filename
+                )
+
+            if exception is not None:
+                # Exception occurred in render thread
+                raise exception
+
+            # Render completed successfully
+            return self.environment.concat(result)  # type: ignore
 
     async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This works similar to :meth:`render` but returns a coroutine
@@ -1305,14 +1372,41 @@ class Template:
                 "The environment was not created with async mode enabled."
             )
 
+        timeout = kwargs.pop('timeout', self.environment.timeout)
         ctx = self.new_context(dict(*args, **kwargs))
 
-        try:
-            return self.environment.concat(  # type: ignore
-                [n async for n in self.root_render_func(ctx)]  # type: ignore
-            )
-        except Exception:
-            return self.environment.handle_exception()
+        if timeout is None:
+            try:
+                return self.environment.concat(  # type: ignore
+                    [n async for n in self.root_render_func(ctx)]  # type: ignore
+                )
+            except Exception:
+                return self.environment.handle_exception()
+        else:
+            import asyncio
+            import time
+            from .exceptions import TemplateTimeoutError
+
+            start_time = time.time()
+
+            async def render_task():
+                return [n async for n in self.root_render_func(ctx)]  # type: ignore
+
+            try:
+                result = await asyncio.wait_for(render_task(), timeout=timeout)
+                elapsed = time.time() - start_time
+                return self.environment.concat(result)  # type: ignore
+            except asyncio.TimeoutError:
+                elapsed = time.time() - start_time
+                raise TemplateTimeoutError(
+                    f"Template rendering exceeded timeout of {timeout:.2f}s",
+                    timeout=timeout,
+                    elapsed=elapsed,
+                    template_name=self.name,
+                    filename=self.filename
+                )
+            except Exception:
+                return self.environment.handle_exception()
 
     def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a
@@ -1337,12 +1431,70 @@ class Template:
             yield from asyncio.run(to_list())
             return
 
+        timeout = kwargs.pop('timeout', self.environment.timeout)
         ctx = self.new_context(dict(*args, **kwargs))
 
-        try:
-            yield from self.root_render_func(ctx)
-        except Exception:
-            yield self.environment.handle_exception()
+        if timeout is None:
+            try:
+                yield from self.root_render_func(ctx)
+            except Exception:
+                yield self.environment.handle_exception()
+        else:
+            import threading
+            import time
+            from .exceptions import TemplateTimeoutError
+            from queue import Queue, Empty
+
+            queue: Queue[t.Any] = Queue()
+            exception = None
+
+            def render_thread():
+                nonlocal exception
+                try:
+                    for item in self.root_render_func(ctx):
+                        queue.put(('item', item))
+                    queue.put(('done', None))
+                except Exception as e:
+                    exception = e
+                    queue.put(('error', e))
+
+            thread = threading.Thread(target=render_thread)
+            thread.start()
+
+            start_time = time.time()
+            while True:
+                try:
+                    elapsed = time.time() - start_time
+                    remaining = timeout - elapsed
+                    if remaining <= 0:
+                        # Timeout occurred
+                        raise TemplateTimeoutError(
+                            f"Template rendering exceeded timeout of {timeout:.2f}s",
+                            timeout=timeout,
+                            elapsed=elapsed,
+                            template_name=self.name,
+                            filename=self.filename
+                        )
+                    # Wait for item with remaining timeout
+                    msg_type, msg_data = queue.get(timeout=remaining)
+                    if msg_type == 'item':
+                        yield msg_data
+                    elif msg_type == 'done':
+                        # Render completed successfully
+                        return
+                    elif msg_type == 'error':
+                        # Exception occurred in render thread
+                        raise msg_data
+                except Empty:
+                    # Queue is empty, timeout occurred
+                    elapsed = time.time() - start_time
+                    raise TemplateTimeoutError(
+                        f"Template rendering exceeded timeout of {timeout:.2f}s",
+                        timeout=timeout,
+                        elapsed=elapsed,
+                        template_name=self.name,
+                        filename=self.filename
+                    )
 
     async def generate_async(
         self, *args: t.Any, **kwargs: t.Any
@@ -1355,16 +1507,76 @@ class Template:
                 "The environment was not created with async mode enabled."
             )
 
+        timeout = kwargs.pop('timeout', self.environment.timeout)
         ctx = self.new_context(dict(*args, **kwargs))
 
-        try:
-            agen: t.AsyncGenerator[str, None] = self.root_render_func(ctx)  # type: ignore[assignment]
+        if timeout is None:
+            try:
+                agen: t.AsyncGenerator[str, None] = self.root_render_func(ctx)  # type: ignore[assignment]
 
-            async with aclosing(agen):
-                async for event in agen:
-                    yield event
-        except Exception:
-            yield self.environment.handle_exception()
+                async with aclosing(agen):
+                    async for event in agen:
+                        yield event
+            except Exception:
+                yield self.environment.handle_exception()
+        else:
+            import asyncio
+            import time
+            from .exceptions import TemplateTimeoutError
+
+            start_time = time.time()
+
+            async def generate_task():
+                agen: t.AsyncGenerator[str, None] = self.root_render_func(ctx)  # type: ignore[assignment]
+
+                async with aclosing(agen):
+                    async for event in agen:
+                        yield event
+
+            # Wrap the generator in a task
+            task = asyncio.create_task(generate_task().__anext__())
+
+            try:
+                while True:
+                    elapsed = time.time() - start_time
+                    remaining = timeout - elapsed
+                    if remaining <= 0:
+                        # Timeout occurred
+                        raise TemplateTimeoutError(
+                            f"Template rendering exceeded timeout of {timeout:.2f}s",
+                            timeout=timeout,
+                            elapsed=elapsed,
+                            template_name=self.name,
+                            filename=self.filename
+                        )
+
+                    # Wait for the next item with remaining timeout
+                    done, pending = await asyncio.wait([task], timeout=remaining)
+
+                    if task in done:
+                        try:
+                            item = task.result()
+                            yield item
+                            # Schedule next item
+                            task = asyncio.create_task(generate_task().__anext__())
+                        except StopAsyncIteration:
+                            # Render completed successfully
+                            return
+                        except Exception as e:
+                            # Exception occurred in generate task
+                            raise e
+                    else:
+                        # Task is still pending, timeout occurred
+                        elapsed = time.time() - start_time
+                        raise TemplateTimeoutError(
+                            f"Template rendering exceeded timeout of {timeout:.2f}s",
+                            timeout=timeout,
+                            elapsed=elapsed,
+                            template_name=self.name,
+                            filename=self.filename
+                        )
+            except Exception:
+                yield self.environment.handle_exception()
 
     def new_context(
         self,
